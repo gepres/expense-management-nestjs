@@ -273,7 +273,7 @@ ${JSON.stringify(
       content: response,
       timestamp: Timestamp.now(),
       metadata: {
-        model: 'claude-sonnet-4',
+        model: 'claude-sonnet-4-6',
       },
     };
 

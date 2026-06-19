@@ -81,8 +81,7 @@ export class AnthropicService {
   ) {
     const apiKey = this.configService.get<string>('anthropic.apiKey');
     this.model =
-      this.configService.get<string>('anthropic.model') ||
-      'claude-sonnet-4-20250514';
+      this.configService.get<string>('anthropic.model') || 'claude-sonnet-4-6';
 
     this.client = new Anthropic({
       apiKey,
@@ -100,13 +99,24 @@ export class AnthropicService {
     return {
       ANTHROPIC_MODEL_PRIMARY: process.env.ANTHROPIC_MODEL_PRIMARY,
       ANTHROPIC_MODEL_HELPER: process.env.ANTHROPIC_MODEL_HELPER,
+      ANTHROPIC_MODEL_VISION: process.env.ANTHROPIC_MODEL_VISION,
       OPENAI_MODEL_TRANSCRIBE: process.env.OPENAI_MODEL_TRANSCRIBE,
     };
   }
 
-  /** Modelo del tier primary (vision + parseo principal), env-tiered. */
+  /** Modelo del tier primary (parseo principal de texto/voz), env-tiered. */
   private primaryModel(): string {
     return modelParams('primary', this.modelEnv()).model;
+  }
+
+  /**
+   * Modelo del tier vision (OCR de comprobantes), aislado de `primary`:
+   * permite bajar SOLO el OCR a Haiku 4.5 (~3× más barato) vía
+   * `ANTHROPIC_MODEL_VISION`, sin tocar el parse de texto ni el chat.
+   * Default = Sonnet (vía @gastos/expense-ai).
+   */
+  private visionModel(): string {
+    return modelParams('vision', this.modelEnv()).model;
   }
 
   /** Modelo del tier helper (fallbacks acotados, p.ej. taxonomía). */
@@ -198,7 +208,7 @@ export class AnthropicService {
   ): Promise<any> {
     try {
       this.logger.log('Extracting receipt data with Claude Vision');
-      const model = this.primaryModel();
+      const model = this.visionModel();
 
       const response = await this.client.messages.create({
         model,
@@ -300,7 +310,7 @@ export class AnthropicService {
     subcategory: string | null;
     confidence: number;
   }> {
-    const model = this.primaryModel();
+    const model = this.visionModel();
 
     const categoriasBlock =
       opts.kind === 'expense' && opts.categories && opts.categories.length
