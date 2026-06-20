@@ -2,6 +2,7 @@ import { Module, Global } from '@nestjs/common';
 import { UsageService } from './usage.service';
 import { QuotaService } from './quota.service';
 import { VendorCostService } from './vendor-cost.service';
+import { ModelsConfigService } from './models-config.service';
 import { AiUsageController } from './ai-usage.controller';
 
 /**
@@ -15,7 +16,12 @@ import { AiUsageController } from './ai-usage.controller';
 @Global()
 @Module({
   controllers: [AiUsageController],
-  providers: [UsageService, QuotaService, VendorCostService],
+  providers: [
+    UsageService,
+    QuotaService,
+    VendorCostService,
+    ModelsConfigService,
+  ],
   exports: [UsageService, QuotaService],
 })
 export class AiUsageModule {}

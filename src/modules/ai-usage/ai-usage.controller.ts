@@ -19,6 +19,7 @@ import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import type { FirebaseUser } from '../../common/interfaces/firebase-user.interface';
 import { QuotaService } from './quota.service';
 import { VendorCostService } from './vendor-cost.service';
+import { ModelsConfigService } from './models-config.service';
 import { UpdateQuotaConfigDto } from './dto/update-quota-config.dto';
 import { AdjustQuotaDto } from './dto/adjust-quota.dto';
 
@@ -42,6 +43,7 @@ export class AiUsageController {
   constructor(
     private readonly quotaService: QuotaService,
     private readonly vendorCostService: VendorCostService,
+    private readonly modelsConfigService: ModelsConfigService,
   ) {}
 
   @Get('me')
@@ -95,6 +97,18 @@ export class AiUsageController {
     @Body() dto: AdjustQuotaDto,
   ) {
     return this.quotaService.adjustUserQuota(user.uid, dto);
+  }
+
+  @Get('models')
+  @UseGuards(AdminGuard)
+  @ApiOperation({
+    summary: 'Modelos de IA en uso por grupo de features (admin)',
+    description:
+      'Modelos resueltos desde env/config del backend (data real, no estática). Incluye la env que controla cada grupo y las features afectadas.',
+  })
+  @ApiResponse({ status: 200, description: 'Config de modelos por grupo' })
+  getModels() {
+    return this.modelsConfigService.getModelConfig();
   }
 
   @Get('vendor-cost')
