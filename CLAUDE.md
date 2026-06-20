@@ -207,7 +207,11 @@ FIREBASE_STORAGE_BUCKET=your-project.appspot.com
 
 # Anthropic
 ANTHROPIC_API_KEY=sk-ant-xxxxxxxxxxxxx
-ANTHROPIC_MODEL=claude-sonnet-4-20250514
+ANTHROPIC_MODEL=claude-sonnet-4-6            # chat asistente
+ANTHROPIC_ANALYTICS_MODEL=claude-sonnet-4-6  # métricas PRO (hereda ANTHROPIC_MODEL)
+ANTHROPIC_MODEL_PRIMARY=claude-sonnet-4-6    # parse de texto/voz
+ANTHROPIC_MODEL_VISION=claude-haiku-4-5      # OCR de comprobantes (aislado de PRIMARY)
+ANTHROPIC_MODEL_HELPER=claude-haiku-4-5      # clasificaciones acotadas
 
 # Rate Limiting
 THROTTLE_LIMIT=100
