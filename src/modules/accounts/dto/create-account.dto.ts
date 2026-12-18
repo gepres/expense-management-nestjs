@@ -27,6 +27,16 @@ export class CreateAccountDto {
   type: AccountType;
 
   @ApiPropertyOptional({
+    enum: ['debit', 'credit'],
+    nullable: true,
+    description:
+      'Modalidad opcional para Banco o Tarjeta. Envía null para quitarla.',
+  })
+  @IsOptional()
+  @IsIn(['debit', 'credit'])
+  cardType?: 'debit' | 'credit' | null;
+
+  @ApiPropertyOptional({
     example: 'BCP',
     description:
       'Nombre del banco (libre). Solo aplica si type=bank o savings.',
@@ -94,11 +104,13 @@ export class CreateAccountDto {
 
   @ApiPropertyOptional({
     example: 5000,
-    description: 'Límite de crédito (solo para type=card).',
+    description: 'Límite informativo para crédito o tarjeta sin modalidad.',
+    type: Number,
+    nullable: true,
   })
   @IsOptional()
-  @IsNumber()
-  creditLimit?: number;
+  @IsNumber({ maxDecimalPlaces: 2 })
+  creditLimit?: number | null;
 
   @ApiPropertyOptional({
     type: CardDataDto,

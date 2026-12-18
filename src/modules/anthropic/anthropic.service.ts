@@ -1,3 +1,9 @@
+import {
+  messageUsage,
+  answerText,
+  claudeOptions,
+  type RouteKey,
+} from '@gastos/expense-ai';
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import Anthropic from '@anthropic-ai/sdk';
@@ -6,25 +12,17 @@ import {
   buildChatPromptWithContext,
 } from './prompts/chat.prompt';
 import {
-  modelParams,
   buildReceiptExtractionPrompt,
   buildVoiceExpensePrompt,
   parseReceipt,
   parseVoice,
   isExtractionError,
-  type ModelEnv,
   type ReceiptExtraction,
   type VoiceExtraction,
   type ExtractionError,
 } from '@gastos/expense-ai';
 import { UsageService } from '../ai-usage/usage.service';
 import { UsageContext } from '../ai-usage/interfaces/ai-usage.interface';
-
-/** Forma mínima del `usage` que devuelve la API de mensajes. */
-interface AnthropicUsageLike {
-  input_tokens?: number;
-  output_tokens?: number;
-}
 
 /**
  * Resultado estructurado del análisis de métricas (endpoint PRO
@@ -73,76 +71,43 @@ export interface MetricsRoast {
 export class AnthropicService {
   private readonly logger = new Logger(AnthropicService.name);
   private client: Anthropic;
-  private model: string;
 
   constructor(
     private configService: ConfigService,
     private readonly usageService: UsageService,
   ) {
     const apiKey = this.configService.get<string>('anthropic.apiKey');
-    this.model =
-      this.configService.get<string>('anthropic.model') || 'claude-sonnet-4-6';
 
     this.client = new Anthropic({
       apiKey,
+      maxRetries: 0,
     });
 
     this.logger.log('Anthropic service initialized');
   }
 
-  /**
-   * Env de modelos homologado con functions (`@gastos/expense-ai`).
-   * Mismas variables que el repo de WhatsApp; si faltan, el paquete usa
-   * sus defaults (primary `claude-sonnet-4-6`).
-   */
-  private modelEnv(): ModelEnv {
-    return {
-      ANTHROPIC_MODEL_PRIMARY: process.env.ANTHROPIC_MODEL_PRIMARY,
-      ANTHROPIC_MODEL_HELPER: process.env.ANTHROPIC_MODEL_HELPER,
-      ANTHROPIC_MODEL_VISION: process.env.ANTHROPIC_MODEL_VISION,
-      OPENAI_MODEL_TRANSCRIBE: process.env.OPENAI_MODEL_TRANSCRIBE,
-    };
-  }
-
-  /** Modelo del tier primary (parseo principal de texto/voz), env-tiered. */
-  private primaryModel(): string {
-    return modelParams('primary', this.modelEnv()).model;
-  }
-
-  /**
-   * Modelo del tier vision (OCR de comprobantes), aislado de `primary`:
-   * permite bajar SOLO el OCR a Haiku 4.5 (~3× más barato) vía
-   * `ANTHROPIC_MODEL_VISION`, sin tocar el parse de texto ni el chat.
-   * Default = Sonnet (vía @gastos/expense-ai).
-   */
-  private visionModel(): string {
-    return modelParams('vision', this.modelEnv()).model;
-  }
-
-  /** Modelo del tier helper (fallbacks acotados, p.ej. taxonomía). */
-  private helperModel(): string {
-    return modelParams('helper', this.modelEnv()).model;
-  }
-
-  /**
-   * Registra el consumo de una llamada (best-effort, no bloquea).
-   * `usageCtx` lo provee el call site; si falta, scope `app` (no cuenta cuota).
-   */
-  private trackUsage(
-    model: string,
-    usage: AnthropicUsageLike | undefined,
+  private async complete(
+    key: RouteKey,
     usageCtx: Partial<UsageContext> | undefined,
     feature: string,
-  ): void {
-    void this.usageService.record({
+    params: Omit<Anthropic.MessageCreateParamsNonStreaming, 'model'>,
+  ) {
+    const { value, info } = await this.usageService.run(key, (model) =>
+      this.client.messages.create({ ...params, ...claudeOptions(model) }),
+    );
+    await this.usageService.record({
       provider: 'anthropic',
-      model,
-      inputTokens: usage?.input_tokens ?? 0,
-      outputTokens: usage?.output_tokens ?? 0,
+      model: info.model,
+      routing: info,
+      ...messageUsage(value.usage),
       userId: usageCtx?.userId ?? null,
       scope: usageCtx?.scope ?? 'app',
       feature: usageCtx?.feature ?? feature,
     });
+    const text = answerText(value.content);
+    if (!text || value.stop_reason === 'max_tokens')
+      throw new Error('Respuesta incompleta del asistente');
+    return text;
   }
 
   async sendMessage(
@@ -169,21 +134,16 @@ export class AnthropicService {
         `Sending message to Claude (${messages.length} messages in history)`,
       );
 
-      const response = await this.client.messages.create({
-        model: this.model,
+      const textResult = await this.complete('chat', usageCtx, 'chat', {
         max_tokens: 2048,
         system: CHAT_SYSTEM_PROMPT,
         messages,
       });
-
-      this.trackUsage(this.model, response.usage, usageCtx, 'chat');
-
-      const content = response.content[0];
-      if (content.type === 'text') {
+      if (textResult) {
         this.logger.log(
-          `Received response from Claude (${content.text.length} chars)`,
+          `Received response from Claude (${textResult.length} chars)`,
         );
-        return content.text;
+        return textResult;
       }
 
       throw new Error('Unexpected response type from Anthropic');
@@ -208,42 +168,44 @@ export class AnthropicService {
   ): Promise<any> {
     try {
       this.logger.log('Extracting receipt data with Claude Vision');
-      const model = this.visionModel();
 
-      const response = await this.client.messages.create({
-        model,
-        max_tokens: 1024,
-        messages: [
-          {
-            role: 'user',
-            content: [
-              {
-                type: 'image',
-                source: {
-                  type: 'base64',
-                  media_type: mimeType as any,
-                  data: imageBase64,
+      const textResult = await this.complete(
+        'vision',
+        usageCtx,
+        'receipt_ocr',
+        {
+          max_tokens: 1024,
+          messages: [
+            {
+              role: 'user',
+              content: [
+                {
+                  type: 'image',
+                  source: {
+                    type: 'base64',
+                    media_type: mimeType as
+                      | 'image/jpeg'
+                      | 'image/png'
+                      | 'image/gif'
+                      | 'image/webp',
+                    data: imageBase64,
+                  },
                 },
-              },
-              {
-                type: 'text',
-                text: buildReceiptExtractionPrompt(),
-              },
-            ],
-          },
-        ],
-      });
-
-      this.trackUsage(model, response.usage, usageCtx, 'receipt_ocr');
-
-      const content = response.content[0];
-      if (content.type !== 'text') {
+                {
+                  type: 'text',
+                  text: buildReceiptExtractionPrompt(),
+                },
+              ],
+            },
+          ],
+        },
+      );
+      if (!textResult) {
         throw new Error('Unexpected response type from Anthropic');
       }
 
-      const parsed: ReceiptExtraction | ExtractionError | null = parseReceipt(
-        content.text,
-      );
+      const parsed: ReceiptExtraction | ExtractionError | null =
+        parseReceipt(textResult);
       if (!parsed) throw new Error('Failed to parse receipt data');
       if (isExtractionError(parsed)) {
         // El modelo dijo que no es un comprobante válido.
@@ -310,8 +272,6 @@ export class AnthropicService {
     subcategory: string | null;
     confidence: number;
   }> {
-    const model = this.visionModel();
-
     const categoriasBlock =
       opts.kind === 'expense' && opts.categories && opts.categories.length
         ? `Categorías disponibles del usuario (elige UNA EXACTA o null si ninguna calza):\n${JSON.stringify(opts.categories)}\n` +
@@ -352,35 +312,39 @@ Reglas:
 - Si la imagen NO es un comprobante, devuelve TODO null y confidence 0.
 - SOLO el JSON, sin envolverlo en \`\`\`.`;
 
-    const response = await this.client.messages.create({
-      model,
-      max_tokens: 1024,
-      messages: [
-        {
-          role: 'user',
-          content: [
-            {
-              type: 'image',
-              source: {
-                type: 'base64',
-                media_type: mimeType as any,
-                data: imageBase64,
+    const textResult = await this.complete(
+      'vision',
+      usageCtx,
+      'shared-receipt-scan',
+      {
+        max_tokens: 1024,
+        messages: [
+          {
+            role: 'user',
+            content: [
+              {
+                type: 'image',
+                source: {
+                  type: 'base64',
+                  media_type: mimeType as
+                    | 'image/jpeg'
+                    | 'image/png'
+                    | 'image/gif'
+                    | 'image/webp',
+                  data: imageBase64,
+                },
               },
-            },
-            { type: 'text', text: prompt },
-          ],
-        },
-      ],
-    });
-
-    this.trackUsage(model, response.usage, usageCtx, 'shared-receipt-scan');
-
-    const content = response.content[0];
-    if (content.type !== 'text') {
+              { type: 'text', text: prompt },
+            ],
+          },
+        ],
+      },
+    );
+    if (!textResult) {
       throw new Error('Unexpected response type from Anthropic');
     }
 
-    const jsonMatch = content.text.match(/\{[\s\S]*\}/);
+    const jsonMatch = textResult.match(/\{[\s\S]*\}/);
     if (!jsonMatch) {
       throw new Error('No JSON found in shared-receipt extraction response');
     }
@@ -439,25 +403,24 @@ Reglas:
     todayISO: string,
     usageCtx?: Partial<UsageContext>,
   ): Promise<VoiceExtraction | ExtractionError> {
-    const model = this.primaryModel();
-    const response = await this.client.messages.create({
-      model,
-      max_tokens: 1024,
-      messages: [
-        {
-          role: 'user',
-          content: buildVoiceExpensePrompt(transcript, todayISO),
-        },
-      ],
-    });
-
-    this.trackUsage(model, response.usage, usageCtx, 'voice_expense');
-
-    const content = response.content[0];
-    if (content.type !== 'text') {
+    const textResult = await this.complete(
+      'primary',
+      usageCtx,
+      'voice_expense',
+      {
+        max_tokens: 1024,
+        messages: [
+          {
+            role: 'user',
+            content: buildVoiceExpensePrompt(transcript, todayISO),
+          },
+        ],
+      },
+    );
+    if (!textResult) {
       throw new Error('Unexpected response type from Anthropic');
     }
-    const parsed = parseVoice(content.text);
+    const parsed = parseVoice(textResult);
     if (!parsed) throw new Error('No valid expense data extracted');
     return parsed;
   }
@@ -480,22 +443,22 @@ El usuario tiene un gasto con:
 ¿Cuál de las categorías disponibles es la más apropiada?
 Responde solo con el nombre exacto de la categoría.`;
 
-      const response = await this.client.messages.create({
-        model: this.model,
-        max_tokens: 50,
-        messages: [
-          {
-            role: 'user',
-            content: prompt,
-          },
-        ],
-      });
-
-      this.trackUsage(this.model, response.usage, usageCtx, 'autocategorize');
-
-      const content = response.content[0];
-      if (content.type === 'text') {
-        const suggestedCategory = content.text.trim();
+      const textResult = await this.complete(
+        'helper',
+        usageCtx,
+        'autocategorize',
+        {
+          max_tokens: 512,
+          messages: [
+            {
+              role: 'user',
+              content: prompt,
+            },
+          ],
+        },
+      );
+      if (textResult) {
+        const suggestedCategory = textResult.trim();
         this.logger.log(`Suggested category: ${suggestedCategory}`);
         return suggestedCategory;
       }
@@ -528,18 +491,17 @@ Responde solo con el nombre exacto de la categoría.`;
         'la lista>"} o {"categoria": null} si ninguna corresponde con ' +
         'confianza razonable. SOLO el JSON.';
 
-      const model = this.helperModel();
-      const response = await this.client.messages.create({
-        model,
-        max_tokens: 128,
-        messages: [{ role: 'user', content: prompt }],
-      });
-
-      this.trackUsage(model, response.usage, usageCtx, 'category_classify');
-
-      const content = response.content[0];
-      if (content.type !== 'text') return null;
-      const jsonMatch = content.text.match(/\{[\s\S]*\}/);
+      const textResult = await this.complete(
+        'helper',
+        usageCtx,
+        'category_classify',
+        {
+          max_tokens: 512,
+          messages: [{ role: 'user', content: prompt }],
+        },
+      );
+      if (!textResult) return null;
+      const jsonMatch = textResult.match(/\{[\s\S]*\}/);
       if (!jsonMatch) return null;
       const parsed = JSON.parse(jsonMatch[0]) as { categoria?: unknown };
       if (!parsed.categoria || typeof parsed.categoria !== 'string') {
@@ -567,27 +529,22 @@ Responde solo con el nombre exacto de la categoría.`;
 Genera una descripción breve y clara del gasto (máximo 50 caracteres).
 Responde solo con la descripción, sin explicaciones adicionales.`;
 
-      const response = await this.client.messages.create({
-        model: this.model,
-        max_tokens: 100,
-        messages: [
-          {
-            role: 'user',
-            content: prompt,
-          },
-        ],
-      });
-
-      this.trackUsage(
-        this.model,
-        response.usage,
+      const textResult = await this.complete(
+        'chat',
         usageCtx,
         'enhance_description',
+        {
+          max_tokens: 512,
+          messages: [
+            {
+              role: 'user',
+              content: prompt,
+            },
+          ],
+        },
       );
-
-      const content = response.content[0];
-      if (content.type === 'text') {
-        return content.text.trim();
+      if (textResult) {
+        return textResult.trim();
       }
 
       throw new Error('Unexpected response type from Anthropic');
@@ -627,23 +584,23 @@ Proporciona:
 
 Formatea tu respuesta en secciones claras.`;
 
-      const response = await this.client.messages.create({
-        model: this.model,
-        max_tokens: 2048,
-        system: CHAT_SYSTEM_PROMPT,
-        messages: [
-          {
-            role: 'user',
-            content: prompt,
-          },
-        ],
-      });
-
-      this.trackUsage(this.model, response.usage, usageCtx, 'analyze_expenses');
-
-      const content = response.content[0];
-      if (content.type === 'text') {
-        const text = content.text;
+      const textResult = await this.complete(
+        'chat',
+        usageCtx,
+        'analyze_expenses',
+        {
+          max_tokens: 2048,
+          system: CHAT_SYSTEM_PROMPT,
+          messages: [
+            {
+              role: 'user',
+              content: prompt,
+            },
+          ],
+        },
+      );
+      if (textResult) {
+        const text = textResult;
 
         // Extraer recomendaciones e insights del texto
         const recommendations: string[] = [];
@@ -696,9 +653,6 @@ Formatea tu respuesta en secciones claras.`;
     focus?: string,
     usageCtx?: Partial<UsageContext>,
   ): Promise<MetricsAiResult> {
-    const analyticsModel =
-      this.configService.get<string>('anthropic.analyticsModel') || this.model;
-
     const focoLinea = focus ? `\nEnfócate especialmente en: "${focus}".` : '';
 
     const prompt = `Eres un analista financiero personal. Analiza el siguiente resumen YA CALCULADO de gastos del usuario (montos en su moneda, no conviertas).${focoLinea}
@@ -717,26 +671,21 @@ Responde ÚNICAMENTE con un objeto JSON válido (sin markdown, sin texto extra) 
 Reglas: máximo 5 recomendaciones, 4 insights y 4 anomalías. Sé específico con cifras del resumen. "ahorroEstimado" es un número (0 si no aplica). Español, tono directo y motivador.`;
 
     try {
-      const response = await this.client.messages.create({
-        model: analyticsModel,
-        max_tokens: 2048,
-        system: CHAT_SYSTEM_PROMPT,
-        messages: [{ role: 'user', content: prompt }],
-      });
-
-      this.trackUsage(
-        analyticsModel,
-        response.usage,
+      const textResult = await this.complete(
+        'analytics',
         usageCtx,
         'metrics_insights',
+        {
+          max_tokens: 2048,
+          system: CHAT_SYSTEM_PROMPT,
+          messages: [{ role: 'user', content: prompt }],
+        },
       );
-
-      const content = response.content[0];
-      if (content.type !== 'text') {
+      if (!textResult) {
         throw new Error('Unexpected response type from Anthropic');
       }
 
-      const jsonMatch = content.text.match(/\{[\s\S]*\}/);
+      const jsonMatch = textResult.match(/\{[\s\S]*\}/);
       if (!jsonMatch) {
         throw new Error('No JSON found in metrics analysis response');
       }
@@ -773,9 +722,6 @@ Reglas: máximo 5 recomendaciones, 4 insights y 4 anomalías. Sé específico co
     tono: 'suave' | 'picante' = 'picante',
     usageCtx?: Partial<UsageContext>,
   ): Promise<MetricsRoast> {
-    const analyticsModel =
-      this.configService.get<string>('anthropic.analyticsModel') || this.model;
-
     const intensidad =
       tono === 'suave'
         ? 'Burlón pero tierno, como un amigo que te molesta con cariño.'
@@ -799,27 +745,22 @@ Responde ÚNICAMENTE con JSON válido (sin markdown) con esta forma exacta:
 }`;
 
     try {
-      const response = await this.client.messages.create({
-        model: analyticsModel,
-        max_tokens: 1024,
-        system:
-          'Eres un comediante financiero peruano. Haces humor inteligente y amigable sobre hábitos de gasto. Nunca eres ofensivo ni humillante.',
-        messages: [{ role: 'user', content: prompt }],
-      });
-
-      this.trackUsage(
-        analyticsModel,
-        response.usage,
+      const textResult = await this.complete(
+        'analytics',
         usageCtx,
         'metrics_roast',
+        {
+          max_tokens: 1024,
+          system:
+            'Eres un comediante financiero peruano. Haces humor inteligente y amigable sobre hábitos de gasto. Nunca eres ofensivo ni humillante.',
+          messages: [{ role: 'user', content: prompt }],
+        },
       );
-
-      const content = response.content[0];
-      if (content.type !== 'text') {
+      if (!textResult) {
         throw new Error('Unexpected response type from Anthropic');
       }
 
-      const jsonMatch = content.text.match(/\{[\s\S]*\}/);
+      const jsonMatch = textResult.match(/\{[\s\S]*\}/);
       if (!jsonMatch) {
         throw new Error('No JSON found in roast response');
       }

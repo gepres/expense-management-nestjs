@@ -1,5 +1,6 @@
 import {
   Controller,
+  BadRequestException,
   Post,
   Body,
   Headers,
@@ -19,6 +20,7 @@ import { PaymentMethodsService } from '../payment-methods/payment-methods.servic
 import { ConfigService } from '@nestjs/config';
 import { AnthropicService } from '../anthropic/anthropic.service';
 import axios from 'axios';
+import { requestMetaLink, removeMetaLink } from './meta-link';
 
 interface TwilioWebhookBody {
   MessageSid: string;
@@ -52,6 +54,9 @@ export class WhatsappController {
     @Headers('x-twilio-signature') signature: string,
     @Res() res: Response,
   ) {
+    if (this.configService.get('WHATSAPP_PROVIDER') === 'meta') {
+      return res.sendStatus(HttpStatus.NOT_FOUND);
+    }
     this.logger.log(`📨 Webhook received from: ${body.From}`);
     this.logger.log(`📝 Message: ${body.Body}`);
     this.logger.log(`🆔 MessageSid: ${body.MessageSid}`);
@@ -647,13 +652,48 @@ export class WhatsappController {
     await this.whatsappService.sendMessage(phoneNumber, helpText);
   }
 
+  // Las rutas de prueba nunca deben caer en el envío de bienvenida de Twilio,
+  // incluso si se revierte la API y queda una versión nueva de la web en caché.
+  private requireMeta() {
+    const mode = this.configService.get<string>('WHATSAPP_PROVIDER');
+    if (mode !== 'meta' && mode !== 'both') {
+      throw new BadRequestException('El bot de WhatsApp aún no está configurado.');
+    }
+  }
+
+  @Post('meta/link')
+  @UseGuards(FirebaseAuthGuard)
+  async linkMeta(
+    @Req() req: { user: { uid: string } },
+    @Body() body: { phoneNumber: string },
+  ) {
+    this.requireMeta();
+    return requestMetaLink(this.firebaseService.getFirestore(), req.user.uid, body?.phoneNumber);
+  }
+
+  @Post('meta/unlink')
+  @UseGuards(FirebaseAuthGuard)
+  async unlinkMeta(@Req() req: { user: { uid: string } }) {
+    this.requireMeta();
+    const farewellQueued = await removeMetaLink(this.firebaseService.getFirestore(), req.user.uid);
+    return { success: true, farewellQueued };
+  }
+
   @Post('link')
   @UseGuards(FirebaseAuthGuard)
-  async linkWhatsApp(@Req() req: any, @Body() body: { phoneNumber: string }) {
+  async linkWhatsApp(
+    @Req() req: { user: { uid: string } },
+    @Body() body: { phoneNumber: string; provider?: string },
+  ) {
     const userId = req.user.uid;
     const { phoneNumber } = body;
-
-    this.logger.log(`🔗 Linking WhatsApp for user ${userId}: ${phoneNumber}`);
+    const useMeta = this.configService.get('WHATSAPP_PROVIDER') === 'meta';
+    if (body.provider && body.provider !== (useMeta ? 'meta' : 'twilio')) {
+      throw new BadRequestException('El bot de WhatsApp aún no está configurado.');
+    }
+    if (useMeta) {
+      return this.linkMeta(req, body);
+    }
 
     if (!phoneNumber) {
       throw new Error('Phone number is required');
@@ -717,6 +757,9 @@ export class WhatsappController {
   @UseGuards(FirebaseAuthGuard)
   async unlinkWhatsApp(@Req() req: any) {
     const userId = req.user.uid;
+    if (this.configService.get('WHATSAPP_PROVIDER') === 'meta') {
+      return this.unlinkMeta(req);
+    }
     this.logger.log(`🔗 Unlinking WhatsApp for user ${userId}`);
 
     try {

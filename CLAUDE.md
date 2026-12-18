@@ -2,6 +2,8 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
+> **Despliegues y tablero:** las reglas para agentes están en [`AGENTS.md`](./AGENTS.md). Nada se despliega sin un commit pusheado y cada despliegue referencia su SHA.
+
 ## Documentation Map
 
 Human-facing docs live in `docs/` (Spanish). This file (`CLAUDE.md`, English) is the

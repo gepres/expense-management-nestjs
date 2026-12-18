@@ -5,7 +5,7 @@ import {
   Logger,
   NotFoundException,
 } from '@nestjs/common';
-import { Timestamp } from 'firebase-admin/firestore';
+import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { FirebaseService } from '../firebase/firebase.service';
 import { UsageEventsService } from '../usage-events/usage-events.service';
 import { CreateTransferenciaProgramadaDto } from './dto/create-transferencia-programada.dto';
@@ -16,7 +16,7 @@ import {
   TransferenciaProgramada,
   TransferenciaProgramadaDocument,
 } from './interfaces/programado.interface';
-import { calcularProximaEjecucion } from './utils/calcular-proxima';
+import { calcularProximaEjecucion, horaUnica } from './utils/calcular-proxima';
 import { AccountDocument } from '../accounts/interfaces/account.interface';
 
 const COLLECTION = 'transferenciasProgramadas';
@@ -53,6 +53,13 @@ export class TransferenciasProgramadasService {
     dto: Partial<CreateTransferenciaProgramadaDto>,
   ): void {
     if (!dto.frecuencia) return;
+    if (dto.zonaHoraria !== undefined) {
+      try {
+        new Intl.DateTimeFormat('es', { timeZone: dto.zonaHoraria });
+      } catch {
+        throw new BadRequestException('Zona horaria inválida');
+      }
+    }
     switch (dto.frecuencia) {
       case 'diaria':
         break;
@@ -129,6 +136,8 @@ export class TransferenciasProgramadasService {
     if (account.userId !== userId) {
       throw new NotFoundException(`Cuenta ${label} no encontrada`);
     }
+    if (account.status !== 'active')
+      throw new BadRequestException('La cuenta no está activa');
     return account;
   }
 
@@ -180,10 +189,14 @@ export class TransferenciasProgramadasService {
     const fechaInicio = new Date(dto.fechaInicio);
     const fechaFin = dto.fechaFin ? new Date(dto.fechaFin) : undefined;
     const fechaUnica = dto.fechaUnica ? new Date(dto.fechaUnica) : undefined;
+    const hora =
+      dto.frecuencia === 'unica' && fechaUnica
+        ? horaUnica(fechaUnica, dto.zonaHoraria, dto.hora)
+        : dto.hora;
 
     const proxima = calcularProximaEjecucion({
       frecuencia: dto.frecuencia,
-      hora: dto.hora,
+      hora,
       zonaHoraria: dto.zonaHoraria,
       fechaInicio,
       fechaFin,
@@ -207,7 +220,7 @@ export class TransferenciasProgramadasService {
       monto: dto.monto,
       moneda: dto.moneda,
       frecuencia: dto.frecuencia,
-      hora: dto.hora,
+      hora,
       zonaHoraria: dto.zonaHoraria,
       fechaInicio: Timestamp.fromDate(fechaInicio),
       activo: true,
@@ -289,11 +302,9 @@ export class TransferenciasProgramadasService {
     if (before.userId !== userId)
       throw new ForbiddenException('Acceso denegado');
 
-    if (
-      dto.cuentaOrigenId &&
-      dto.cuentaDestinoId &&
-      dto.cuentaOrigenId === dto.cuentaDestinoId
-    ) {
+    const origenId = dto.cuentaOrigenId ?? before.cuentaOrigenId;
+    const destinoId = dto.cuentaDestinoId ?? before.cuentaDestinoId;
+    if (origenId === destinoId) {
       throw new BadRequestException(
         'La cuenta origen y destino deben ser distintas',
       );
@@ -317,7 +328,19 @@ export class TransferenciasProgramadasService {
         : before.fechaUnica?.toDate(),
     };
 
+    if (merged.frecuencia === 'unica' && merged.fechaUnica) {
+      merged.hora = horaUnica(
+        merged.fechaUnica,
+        merged.zonaHoraria,
+        merged.hora,
+      );
+    }
+    if (dto.ultimoDiaDelMes === true && dto.diaEjecucion === undefined)
+      merged.diaEjecucion = undefined;
+    if (dto.diaEjecucion !== undefined && dto.ultimoDiaDelMes === undefined)
+      merged.ultimoDiaDelMes = false;
     this.validarSchedule({
+      zonaHoraria: merged.zonaHoraria,
       frecuencia: merged.frecuencia,
       diaEjecucion: merged.diaEjecucion,
       ultimoDiaDelMes: merged.ultimoDiaDelMes,
@@ -327,36 +350,30 @@ export class TransferenciasProgramadasService {
       fechaInicio: merged.fechaInicio.toISOString(),
     });
 
-    // Validar cuentas si cambian
+    // Validar el estado resultante incluso si el PATCH solo envía uno de los lados.
     const moneda = dto.moneda ?? before.moneda;
-    const monedaDestino = dto.monedaDestino ?? before.monedaDestino ?? moneda;
-
-    if (dto.cuentaOrigenId) {
-      const origen = await this.verificarCuenta(
-        userId,
-        dto.cuentaOrigenId,
-        'origen',
-      );
-      if (origen.currency !== moneda) {
+    const monedaDestino =
+      dto.monedaDestino ??
+      (dto.cuentaDestinoId && dto.cuentaDestinoId !== before.cuentaDestinoId
+        ? moneda
+        : (before.monedaDestino ?? moneda));
+    if (
+      dto.activo !== false ||
+      dto.cuentaOrigenId ||
+      dto.cuentaDestinoId ||
+      dto.moneda ||
+      dto.monedaDestino
+    ) {
+      const [origen, destino] = await Promise.all([
+        this.verificarCuenta(userId, origenId, 'origen'),
+        this.verificarCuenta(userId, destinoId, 'destino'),
+      ]);
+      if (origen.currency !== moneda || destino.currency !== monedaDestino) {
         throw new BadRequestException(
-          `La moneda (${moneda}) no coincide con la cuenta origen (${origen.currency})`,
+          'La moneda debe coincidir con cada cuenta',
         );
       }
     }
-    if (dto.cuentaDestinoId) {
-      const destino = await this.verificarCuenta(
-        userId,
-        dto.cuentaDestinoId,
-        'destino',
-      );
-      if (destino.currency !== monedaDestino) {
-        throw new BadRequestException(
-          `La monedaDestino (${monedaDestino}) no coincide con la cuenta destino (${destino.currency})`,
-        );
-      }
-    }
-
-    // Validar configuración cross-currency tras el merge
     const esCrossCurrency = monedaDestino !== moneda;
     if (esCrossCurrency) {
       const exchangeRate = dto.exchangeRate ?? before.exchangeRate;
@@ -393,12 +410,20 @@ export class TransferenciasProgramadasService {
     set('monedaDestino', dto.monedaDestino);
     set('exchangeRate', dto.exchangeRate);
     set('usarTasaActual', dto.usarTasaActual);
+    if (!esCrossCurrency) {
+      update.monedaDestino = FieldValue.delete();
+      update.usarTasaActual = FieldValue.delete();
+      update.exchangeRate = FieldValue.delete();
+    }
     set('descripcion', dto.descripcion?.trim());
     set('frecuencia', dto.frecuencia);
     set('diaEjecucion', dto.diaEjecucion);
     set('ultimoDiaDelMes', dto.ultimoDiaDelMes);
     set('intervaloDias', dto.intervaloDias);
-    set('hora', dto.hora);
+    set('hora', merged.hora);
+    if (dto.ultimoDiaDelMes === true) update.diaEjecucion = FieldValue.delete();
+    if (dto.diaEjecucion !== undefined && dto.ultimoDiaDelMes === undefined)
+      update.ultimoDiaDelMes = false;
     set('zonaHoraria', dto.zonaHoraria);
 
     if (dto.fechaInicio)
@@ -416,7 +441,8 @@ export class TransferenciasProgramadasService {
       update.activo = false;
     }
 
-    await ref.update(update);
+    // Evita guardar un cálculo obsoleto si otra edición o un ciclo ya avanzó la fecha.
+    await ref.update(update, { lastUpdateTime: snap.updateTime! });
     const updated = await ref.get();
     return this.toDto(id, updated.data() as TransferenciaProgramadaDocument);
   }

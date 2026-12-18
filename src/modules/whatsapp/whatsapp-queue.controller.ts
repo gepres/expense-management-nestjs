@@ -37,6 +37,9 @@ export class WhatsappQueueController {
     @Headers('x-twilio-signature') signature: string,
     @Res() res: Response,
   ) {
+    if (process.env.WHATSAPP_PROVIDER === 'meta') {
+      return res.sendStatus(HttpStatus.NOT_FOUND);
+    }
     const startTime = Date.now();
     this.logger.log(`📨 Webhook received from: ${body.From}`);
     this.logger.log(`📝 Message: ${body.Body}`);

@@ -1,3 +1,4 @@
+import type { UsageMeasure } from '@gastos/expense-ai';
 /**
  * Contrato de consumo IA (Fase 1: tracking).
  *
@@ -19,15 +20,8 @@ export interface UsageContext {
   feature: string;
 }
 
-export interface RecordUsageParams extends UsageContext {
-  provider: UsageProvider;
-  model: string;
-  /** Tokens reales (Anthropic). */
-  inputTokens?: number;
-  outputTokens?: number;
-  /** Para proveedores sin tokens: nº de imágenes o segundos de audio. */
-  units?: number;
-  unitType?: 'image' | 'audio_seconds';
+export interface RecordUsageParams extends UsageContext, UsageMeasure {
+  routing?: import('@gastos/expense-ai').RouteInfo;
   status?: 'ok' | 'error';
   meta?: Record<string, unknown>;
 }

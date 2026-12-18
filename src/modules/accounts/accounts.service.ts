@@ -5,13 +5,91 @@ import {
   Logger,
   NotFoundException,
 } from '@nestjs/common';
-import { Timestamp } from 'firebase-admin/firestore';
+import {
+  FieldValue,
+  Timestamp,
+  type Transaction,
+} from 'firebase-admin/firestore';
 import { FirebaseService } from '../firebase/firebase.service';
+import { ReconcileBalanceDto } from './dto/reconcile-balance.dto';
 import { CreateAccountDto } from './dto/create-account.dto';
 import { UpdateAccountDto } from './dto/update-account.dto';
-import { Account, AccountDocument } from './interfaces/account.interface';
+import type {
+  Account,
+  AccountDocument,
+  ReconciliationEntry,
+  ReconciliationPage,
+} from './interfaces/account.interface';
 
 const COLLECTION = 'accounts';
+const RECONCILIATIONS = 'reconciliations';
+const HISTORY_PAGE_SIZE = 10;
+
+// Ninguno de estos metadatos altera saldos, movimientos ni el historial.
+function cardFields(dto: UpdateAccountDto, current?: AccountDocument) {
+  if (dto.type === null)
+    throw new BadRequestException('El tipo de cuenta es obligatorio.');
+  const type = dto.type ?? current?.type;
+  const eligible = type === 'bank' || type === 'card';
+  if (
+    dto.cardType != null &&
+    (!eligible || !['credit', 'debit'].includes(dto.cardType))
+  ) {
+    throw new BadRequestException(
+      'Solo Banco y Tarjeta admiten crédito o débito.',
+    );
+  }
+  const cardType = eligible
+    ? dto.cardType === undefined
+      ? current?.cardType
+      : (dto.cardType ?? undefined)
+    : undefined;
+  const allowLimit = cardType === 'credit' || (type === 'card' && !cardType);
+  const limit = dto.creditLimit;
+  if (
+    limit != null &&
+    (!allowLimit ||
+      !Number.isFinite(limit) ||
+      limit < 0 ||
+      !Number.isSafeInteger(Math.round(limit * 100)) ||
+      Math.round(limit * 100) / 100 !== limit)
+  ) {
+    throw new BadRequestException(
+      'El límite requiere crédito o una tarjeta sin modalidad y un importe no negativo de hasta dos decimales.',
+    );
+  }
+  const creditLimit = allowLimit
+    ? limit === undefined
+      ? current?.creditLimit
+      : (limit ?? undefined)
+    : undefined;
+  return { cardType, creditLimit };
+}
+
+function historyEntry(
+  currency: string,
+  reference: NonNullable<AccountDocument['reconciliation']>,
+): ReconciliationEntry {
+  const {
+    at,
+    previousBank,
+    previousCash,
+    bank,
+    cash,
+    sequence = 1,
+  } = reference;
+  return { sequence, currency, at, previousBank, previousCash, bank, cash };
+}
+
+function checkedCents(n: number): number {
+  if (!Number.isSafeInteger(n))
+    throw new BadRequestException('Importe no válido en la cuenta.');
+  return n;
+}
+
+function cents(value: unknown): number {
+  return checkedCents(Math.round(Number(value) * 100));
+}
 
 @Injectable()
 export class AccountsService {
@@ -42,7 +120,7 @@ export class AccountsService {
     const data = doc.data() as AccountDocument;
     if (data.userId !== userId)
       throw new NotFoundException('Cuenta no encontrada');
-    return { ref: doc.ref, data };
+    return { ref: doc.ref, data, lastUpdateTime: doc.updateTime };
   }
 
   /**
@@ -105,15 +183,7 @@ export class AccountsService {
   // ==========================================================================
 
   async create(userId: string, dto: CreateAccountDto): Promise<Account> {
-    if (
-      dto.type === 'card' &&
-      dto.creditLimit !== undefined &&
-      dto.creditLimit < 0
-    ) {
-      throw new BadRequestException(
-        'El límite de crédito no puede ser negativo',
-      );
-    }
+    const card = cardFields(dto);
 
     const initialBankBalance = dto.initialBankBalance ?? 0;
     const initialCashBalance = dto.initialCashBalance ?? 0;
@@ -139,7 +209,8 @@ export class AccountsService {
     if (dto.bank) docData.bank = dto.bank.trim();
     if (dto.icon) docData.icon = dto.icon;
     if (dto.color) docData.color = dto.color;
-    if (dto.creditLimit !== undefined) docData.creditLimit = dto.creditLimit;
+    if (card.cardType) docData.cardType = card.cardType;
+    if (card.creditLimit !== undefined) docData.creditLimit = card.creditLimit;
 
     const docRef = await this.collection().add(docData);
 
@@ -196,7 +267,11 @@ export class AccountsService {
     if (dto.color !== undefined) updates.color = dto.color;
     if (dto.includeInTotal !== undefined)
       updates.includeInTotal = dto.includeInTotal;
-    if (dto.creditLimit !== undefined) updates.creditLimit = dto.creditLimit;
+    const card = cardFields(dto, data);
+    if (card.cardType && card.cardType !== data.cardType)
+      updates.cardType = card.cardType;
+    if (card.creditLimit !== undefined && card.creditLimit !== data.creditLimit)
+      updates.creditLimit = card.creditLimit;
     if (dto.status !== undefined) {
       // No permitir archivar la cuenta default si hay otras activas
       if (dto.status === 'archived' && data.isDefault) {
@@ -222,7 +297,15 @@ export class AccountsService {
       updates.isDefault = newDefault;
     }
 
-    await ref.update(updates);
+    await ref.update({
+      ...updates,
+      ...(data.cardType && !card.cardType
+        ? { cardType: FieldValue.delete() }
+        : {}),
+      ...(data.creditLimit !== undefined && card.creditLimit === undefined
+        ? { creditLimit: FieldValue.delete() }
+        : {}),
+    });
 
     if (updates.isDefault === true) {
       await this.unsetOtherDefaults(userId, id);
@@ -233,7 +316,10 @@ export class AccountsService {
   }
 
   async remove(userId: string, id: string, force = false): Promise<void> {
-    const { ref, data } = await this.assertOwnership(userId, id);
+    const { ref, data, lastUpdateTime } = await this.assertOwnership(
+      userId,
+      id,
+    );
 
     // Si tiene gastos asociados, no permitir hard delete a menos que force=true
     if (!force) {
@@ -251,7 +337,13 @@ export class AccountsService {
       }
     }
 
-    await ref.delete();
+    // Si se concilió durante la comprobación de gastos, no borrar una versión distinta.
+    await ref.delete({ lastUpdateTime });
+    if (data.reconciliation?.sequence) {
+      await this.firebaseService
+        .getFirestore()
+        .recursiveDelete(ref.collection(RECONCILIATIONS));
+    }
 
     // Si era la default, marcar otra como default automáticamente
     if (data.isDefault) {
@@ -275,91 +367,203 @@ export class AccountsService {
   // SALDO Y RECÁLCULO
   // ==========================================================================
 
-  /**
-   * Recalcula `bankBalance` y `cashBalance` desde 0 sumando movimientos:
-   *   bankBalance = initialBankBalance
-   *                 + transfers in (acreditadas en bank)
-   *                 - transfers out (debitadas de bank)
-   *                 - withdrawals (sale de bank)
-   *                 - expenses non-cash
-   *
-   *   cashBalance = initialCashBalance
-   *                 + withdrawals (entra a cash)
-   *                 - expenses cash (descuentan cash)
-   *
-   * Útil como "fix" cuando los datos quedan desincronizados.
-   *
-   * Nota: la lógica de "withdrawals" se concretará cuando refactoricemos el
-   * módulo de movimientos en Fase 5b. Por ahora `recalculate` solo considera
-   * expenses + transfers (consistente con el estado actual del proyecto).
-   */
-  async recalculateBalance(userId: string, id: string): Promise<Account> {
-    const { ref, data } = await this.assertOwnership(userId, id);
-
-    const firestore = this.firebaseService.getFirestore();
-
-    // Sumar gastos asociados (separados por método de pago)
-    const expensesSnap = await firestore
-      .collection('expenses')
-      .where('userId', '==', userId)
-      .where('accountId', '==', id)
-      .get();
-    let totalCashExpenses = 0;
-    let totalBankExpenses = 0;
-    expensesSnap.docs.forEach((d) => {
-      const exp = d.data();
-      const amount = Number(exp.monto || 0);
-      if (exp.metodoPago === 'efectivo') {
-        totalCashExpenses += amount;
-      } else {
-        totalBankExpenses += amount;
+  // Siempre se obtiene el saldo teórico sin conciliaciones anteriores.
+  // No se filtra por fecha económica: una compra registrada hoy puede ser de ayer.
+  private async ledger(
+    tx: Transaction,
+    userId: string,
+    id: string,
+    data: AccountDocument,
+  ) {
+    const db = this.firebaseService.getFirestore();
+    const byAccount = (collection: string, field = 'accountId') =>
+      db
+        .collection(collection)
+        .where('userId', '==', userId)
+        .where(field, '==', id);
+    const [expenses, incoming, outgoing, movements] = await Promise.all([
+      tx.get(byAccount('expenses')),
+      tx.get(byAccount('transfers', 'toAccountId')),
+      tx.get(byAccount('transfers', 'fromAccountId')),
+      tx.get(byAccount('cash-movements')),
+    ]);
+    let pending = false;
+    let bank = cents(data.initialBankBalance ?? 0);
+    let cash = cents(data.initialCashBalance ?? 0);
+    for (const doc of expenses.docs) {
+      const exp = doc.data();
+      if (exp.balanceApplied === false) pending = true;
+      if (exp.balanceApplied === false || exp.balanceApplied === 'error')
+        continue;
+      if (exp.metodoPago === 'efectivo') cash -= cents(exp.monto);
+      else bank -= cents(exp.monto);
+    }
+    for (const doc of incoming.docs) {
+      const t = doc.data();
+      bank += cents(t.amountConverted ?? t.amount);
+    }
+    for (const doc of outgoing.docs) {
+      const t = doc.data();
+      bank -= cents(t.amount) + cents(t.fee ?? 0);
+    }
+    for (const doc of movements.docs) {
+      const movement = doc.data();
+      if (movement.type === 'reversal' || movement.revertedBy) continue;
+      const amount = cents(movement.amount);
+      if (movement.type === 'income') {
+        if (movement.destination === 'cash') cash += amount;
+        else bank += amount;
+      } else if (
+        movement.type === 'withdrawal' ||
+        movement.type === 'deposit_cash'
+      ) {
+        const toCash = movement.type === 'withdrawal' ? amount : -amount;
+        bank -= toCash;
+        cash += toCash;
       }
+    }
+
+    return { bank: checkedCents(bank), cash: checkedCents(cash), pending };
+  }
+
+  async listReconciliations(
+    userId: string,
+    id: string,
+    before?: string,
+  ): Promise<ReconciliationPage> {
+    if (
+      before !== undefined &&
+      (typeof before !== 'string' ||
+        !/^[1-9]\d*$/.test(before) ||
+        !Number.isSafeInteger(Number(before)))
+    ) {
+      throw new BadRequestException('Página de conciliaciones no válida.');
+    }
+    const { ref, data } = await this.assertOwnership(userId, id);
+    const latest = data.reconciliation;
+    if (!latest) return { items: [], nextBefore: null };
+
+    // Las cuentas antiguas conservan una referencia. Leerla no modifica el saldo.
+    if (latest.sequence === undefined) {
+      return {
+        items:
+          before === undefined || Number(before) > 1
+            ? [historyEntry(data.currency, latest)]
+            : [],
+        nextBefore: null,
+      };
+    }
+    let query = ref.collection(RECONCILIATIONS).orderBy('sequence', 'desc');
+    if (before !== undefined) query = query.startAfter(Number(before));
+    const page = await query.limit(HISTORY_PAGE_SIZE + 1).get();
+    const items = page.docs
+      .slice(0, HISTORY_PAGE_SIZE)
+      .map((doc) => doc.data() as ReconciliationEntry);
+    return {
+      items,
+      nextBefore:
+        page.size > HISTORY_PAGE_SIZE ? items[items.length - 1].sequence : null,
+    };
+  }
+
+  async reconcileBalance(
+    userId: string,
+    id: string,
+    dto: ReconcileBalanceDto,
+  ): Promise<Account> {
+    const db = this.firebaseService.getFirestore();
+    const ref = db.collection(COLLECTION).doc(id);
+    return db.runTransaction(async (tx) => {
+      const data = (await tx.get(ref)).data() as AccountDocument | undefined;
+      if (!data || data.userId !== userId)
+        throw new NotFoundException('Cuenta no encontrada');
+      if (data.status !== 'active')
+        throw new ConflictException(
+          'Activa la cuenta antes de conciliar el saldo.',
+        );
+      const currentBank = cents(data.bankBalance),
+        currentCash = cents(data.cashBalance);
+      if (
+        currentBank !== cents(dto.expectedBankBalance) ||
+        currentCash !== cents(dto.expectedCashBalance) ||
+        // Firestore Web trunca los submilisegundos y Admin.toDate redondea.
+        (data.updatedAt.toDate().toISOString() !== dto.expectedUpdatedAt &&
+          data.updatedAt.toMillis() !== Date.parse(dto.expectedUpdatedAt))
+      ) {
+        throw new ConflictException(
+          'La cuenta cambió. Vuelve a abrir la conciliación y revisa los saldos.',
+        );
+      }
+      const bank = cents(dto.bankBalance),
+        cash = cents(dto.cashBalance);
+      if (dto.scope === 'cash' && bank !== currentBank)
+        throw new BadRequestException(
+          'Al conciliar el bolsillo se conserva el saldo bancario.',
+        );
+      if (cash < 0 && cash !== currentCash)
+        throw new BadRequestException('El efectivo no puede ser negativo.');
+      if (bank === currentBank && cash === currentCash)
+        return this.toAccount(id, data);
+      const ledger = await this.ledger(tx, userId, id, data);
+      if (ledger.pending)
+        throw new ConflictException(
+          'Hay gastos pendientes de descontar. Espera a que se actualice el saldo y vuelve a intentarlo.',
+        );
+      const now = Timestamp.now();
+      // Sustituir el desfase en vez de sumarlo evita duplicarlo al conciliar
+      // varias veces y conserva el objetivo aunque el saldo previo tuviera deriva.
+      const previous = data.reconciliation;
+      const sequence = previous ? (previous.sequence ?? 1) + 1 : 1;
+      const reconciliation = {
+        sequence,
+        at: now.toDate().toISOString(),
+        previousBank: currentBank / 100,
+        previousCash: currentCash / 100,
+        bank: bank / 100,
+        cash: cash / 100,
+        bankOffsetCents: checkedCents(bank - ledger.bank),
+        cashOffsetCents: checkedCents(cash - ledger.cash),
+      };
+      const update = {
+        bankBalance: dto.scope === 'cash' ? data.bankBalance : bank / 100,
+        cashBalance: cash / 100,
+        reconciliation,
+        updatedAt: now,
+      };
+      // La misma transacción guarda el saldo y el historial, incluso con reintentos.
+      const history = ref.collection(RECONCILIATIONS);
+      if (previous && previous.sequence === undefined) {
+        tx.create(history.doc('1'), historyEntry(data.currency, previous));
+      }
+      tx.create(
+        history.doc(String(sequence)),
+        historyEntry(data.currency, reconciliation),
+      );
+      tx.update(ref, update);
+      return this.toAccount(id, { ...data, ...update });
     });
+  }
 
-    // Sumar transfers entrantes (van a bankBalance)
-    const transfersInSnap = await firestore
-      .collection('transfers')
-      .where('userId', '==', userId)
-      .where('toAccountId', '==', id)
-      .get();
-    const totalTransfersIn = transfersInSnap.docs.reduce(
-      (sum, d) => sum + (d.data().amountConverted || d.data().amount || 0),
-      0,
-    );
-
-    // Sumar transfers salientes (salen de bankBalance)
-    const transfersOutSnap = await firestore
-      .collection('transfers')
-      .where('userId', '==', userId)
-      .where('fromAccountId', '==', id)
-      .get();
-    const totalTransfersOut = transfersOutSnap.docs.reduce(
-      (sum, d) => sum + (d.data().amount || 0) + (d.data().fee || 0),
-      0,
-    );
-
-    const newBankBalance =
-      data.initialBankBalance +
-      totalTransfersIn -
-      totalTransfersOut -
-      totalBankExpenses;
-    const newCashBalance = data.initialCashBalance - totalCashExpenses;
-
-    await ref.update({
-      bankBalance: newBankBalance,
-      cashBalance: newCashBalance,
-      updatedAt: Timestamp.now(),
-    });
-
-    this.logger.log(
-      `Balance recalculated for ${id}: bank ${data.bankBalance} → ${newBankBalance}, cash ${data.cashBalance} → ${newCashBalance}`,
-    );
-
-    return this.toAccount(id, {
-      ...data,
-      bankBalance: newBankBalance,
-      cashBalance: newCashBalance,
-      updatedAt: Timestamp.now(),
+  /** Conserva la referencia conciliada y aplica solo una vez los cambios del historial. */
+  async recalculateBalance(userId: string, id: string): Promise<Account> {
+    const db = this.firebaseService.getFirestore();
+    const ref = db.collection(COLLECTION).doc(id);
+    return db.runTransaction(async (tx) => {
+      const data = (await tx.get(ref)).data() as AccountDocument | undefined;
+      if (!data || data.userId !== userId)
+        throw new NotFoundException('Cuenta no encontrada');
+      const { bank, cash } = await this.ledger(tx, userId, id, data);
+      const totals = {
+        bankBalance:
+          checkedCents(bank + (data.reconciliation?.bankOffsetCents ?? 0)) /
+          100,
+        cashBalance:
+          checkedCents(cash + (data.reconciliation?.cashOffsetCents ?? 0)) /
+          100,
+        updatedAt: Timestamp.now(),
+      };
+      tx.update(ref, totals);
+      return this.toAccount(id, { ...data, ...totals });
     });
   }
 }

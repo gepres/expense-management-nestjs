@@ -5,7 +5,7 @@ import {
   Logger,
   NotFoundException,
 } from '@nestjs/common';
-import { Timestamp } from 'firebase-admin/firestore';
+import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { FirebaseService } from '../firebase/firebase.service';
 import { UsageEventsService } from '../usage-events/usage-events.service';
 import { CreateGastoProgramadoDto } from './dto/create-gasto-programado.dto';
@@ -16,7 +16,7 @@ import {
   GastoProgramado,
   GastoProgramadoDocument,
 } from './interfaces/programado.interface';
-import { calcularProximaEjecucion } from './utils/calcular-proxima';
+import { calcularProximaEjecucion, horaUnica } from './utils/calcular-proxima';
 import { AccountDocument } from '../accounts/interfaces/account.interface';
 
 const COLLECTION = 'gastosProgramados';
@@ -83,6 +83,13 @@ export class ProgramadosService {
   /** Validaciones cruzadas según frecuencia. */
   private validarSchedule(dto: Partial<CreateGastoProgramadoDto>): void {
     if (!dto.frecuencia) return;
+    if (dto.zonaHoraria !== undefined) {
+      try {
+        new Intl.DateTimeFormat('es', { timeZone: dto.zonaHoraria });
+      } catch {
+        throw new BadRequestException('Zona horaria inválida');
+      }
+    }
 
     switch (dto.frecuencia) {
       case 'semanal':
@@ -164,6 +171,8 @@ export class ProgramadosService {
     if (account.userId !== userId) {
       throw new NotFoundException('Cuenta de origen no encontrada');
     }
+    if (account.status !== 'active')
+      throw new BadRequestException('La cuenta no está activa');
     return account;
   }
 
@@ -186,10 +195,14 @@ export class ProgramadosService {
     const fechaInicio = new Date(dto.fechaInicio);
     const fechaFin = dto.fechaFin ? new Date(dto.fechaFin) : undefined;
     const fechaUnica = dto.fechaUnica ? new Date(dto.fechaUnica) : undefined;
+    const hora =
+      dto.frecuencia === 'unica' && fechaUnica
+        ? horaUnica(fechaUnica, dto.zonaHoraria, dto.hora)
+        : dto.hora;
 
     const proxima = this.calcularProxima({
       frecuencia: dto.frecuencia,
-      hora: dto.hora,
+      hora,
       zonaHoraria: dto.zonaHoraria,
       fechaInicio,
       fechaFin,
@@ -215,7 +228,7 @@ export class ProgramadosService {
       categoria: dto.categoria,
       metodoPago: dto.metodoPago,
       frecuencia: dto.frecuencia,
-      hora: dto.hora,
+      hora,
       zonaHoraria: dto.zonaHoraria,
       fechaInicio: Timestamp.fromDate(fechaInicio),
       activo: true,
@@ -314,7 +327,19 @@ export class ProgramadosService {
         : before.fechaUnica?.toDate(),
     };
 
+    if (merged.frecuencia === 'unica' && merged.fechaUnica) {
+      merged.hora = horaUnica(
+        merged.fechaUnica,
+        merged.zonaHoraria,
+        merged.hora,
+      );
+    }
+    if (dto.ultimoDiaDelMes === true && dto.diaEjecucion === undefined)
+      merged.diaEjecucion = undefined;
+    if (dto.diaEjecucion !== undefined && dto.ultimoDiaDelMes === undefined)
+      merged.ultimoDiaDelMes = false;
     this.validarSchedule({
+      zonaHoraria: merged.zonaHoraria,
       frecuencia: merged.frecuencia,
       diaEjecucion: merged.diaEjecucion,
       ultimoDiaDelMes: merged.ultimoDiaDelMes,
@@ -342,8 +367,11 @@ export class ProgramadosService {
       if (value !== undefined) update[key] = value;
     };
 
-    if (dto.cuentaOrigenId) {
-      const cuenta = await this.verificarCuenta(userId, dto.cuentaOrigenId);
+    if (dto.cuentaOrigenId || dto.moneda || dto.activo === true) {
+      const cuenta = await this.verificarCuenta(
+        userId,
+        dto.cuentaOrigenId ?? before.cuentaOrigenId,
+      );
       const moneda = dto.moneda ?? before.moneda;
       if (cuenta.currency !== moneda) {
         throw new BadRequestException(
@@ -363,7 +391,10 @@ export class ProgramadosService {
     set('diaEjecucion', dto.diaEjecucion);
     set('ultimoDiaDelMes', dto.ultimoDiaDelMes);
     set('intervaloDias', dto.intervaloDias);
-    set('hora', dto.hora);
+    set('hora', merged.hora);
+    if (dto.ultimoDiaDelMes === true) update.diaEjecucion = FieldValue.delete();
+    if (dto.diaEjecucion !== undefined && dto.ultimoDiaDelMes === undefined)
+      update.ultimoDiaDelMes = false;
     set('zonaHoraria', dto.zonaHoraria);
 
     if (dto.fechaInicio)
@@ -382,7 +413,8 @@ export class ProgramadosService {
       update.activo = false;
     }
 
-    await ref.update(update);
+    // Evita guardar un cálculo obsoleto si otra edición o un ciclo ya avanzó la fecha.
+    await ref.update(update, { lastUpdateTime: snap.updateTime! });
     const updated = await ref.get();
     return this.toGastoProgramado(
       id,

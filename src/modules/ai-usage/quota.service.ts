@@ -239,7 +239,10 @@ export class QuotaService {
         { calls?: number }
       >;
       return {
-        tokens: Number(data.totalTokens) || 0,
+        tokens: Math.max(
+          0,
+          (Number(data.totalTokens) || 0) - (Number(data.nonQuotaTokens) || 0),
+        ),
         images: Number(byFeature['metrics_image']?.calls) || 0,
       };
     } catch {
