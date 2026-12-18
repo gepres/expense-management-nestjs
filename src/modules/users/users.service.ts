@@ -1,4 +1,5 @@
 import { Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { removeMetaLink } from '../whatsapp/meta-link';
 import { FirebaseService } from '../firebase/firebase.service';
 import { UserProfile } from './interfaces/user-profile.interface';
 import { UpdateProfileDto } from './dto/update-profile.dto';
@@ -199,7 +200,7 @@ export class UsersService {
       }
 
       // 7. Eliminar documento del usuario
-      await userRef.delete();
+      await removeMetaLink(firestore, userId, true);
 
       // 8. Eliminar usuario de Firebase Authentication
       await auth.deleteUser(userId);

@@ -3,6 +3,7 @@ import {
   Controller,
   Delete,
   Get,
+  HttpCode,
   Param,
   Patch,
   Post,
@@ -16,6 +17,7 @@ import {
   ApiResponse,
   ApiTags,
 } from '@nestjs/swagger';
+import { ReconcileBalanceDto } from './dto/reconcile-balance.dto';
 import { AccountsService } from './accounts.service';
 import { CreateAccountDto } from './dto/create-account.dto';
 import { UpdateAccountDto } from './dto/update-account.dto';
@@ -88,11 +90,49 @@ export class AccountsController {
     return { success: true };
   }
 
+  @Get(':id/reconciliations')
+  @ApiOperation({
+    summary:
+      'Consultar las conciliaciones de la cuenta, de la más reciente a la más antigua',
+  })
+  @ApiQuery({
+    name: 'before',
+    required: false,
+    type: Number,
+    description: 'Número de conciliación anterior al cual continuar',
+  })
+  reconciliations(
+    @CurrentUser() user: FirebaseUser,
+    @Param('id') id: string,
+    @Query('before') before?: string,
+  ) {
+    return this.accountsService.listReconciliations(user.uid, id, before);
+  }
+
+  @Post(':id/reconcile')
+  @HttpCode(200)
+  @ApiOperation({
+    summary: 'Conciliar el saldo real de una cuenta',
+    description:
+      'Fija cuenta y efectivo sin crear movimientos ni cambiar la apertura.',
+  })
+  @ApiResponse({
+    status: 409,
+    description: 'Cuenta archivada, actualizada o con débitos en cola',
+  })
+  reconcile(
+    @CurrentUser() user: FirebaseUser,
+    @Param('id') id: string,
+    @Body() dto: ReconcileBalanceDto,
+  ) {
+    return this.accountsService.reconcileBalance(user.uid, id, dto);
+  }
+
   @Post(':id/recalculate')
   @ApiOperation({
     summary: 'Recalcular saldo de la cuenta',
     description:
-      'Suma initialBalance + transfers in − transfers out − expenses. Útil para reconciliar.',
+      'Reconcilia saldos iniciales, gastos aplicados, transferencias, retiros, depósitos y abonos vigentes.',
   })
   recalculate(@CurrentUser() user: FirebaseUser, @Param('id') id: string) {
     return this.accountsService.recalculateBalance(user.uid, id);

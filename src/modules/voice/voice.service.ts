@@ -13,6 +13,8 @@ export interface ExpenseData {
   descripcion: string;
   metodoPago?: string;
   fecha?: string;
+  hora?: string;
+  confidenceScale: 100;
   confidence: number;
 }
 
@@ -108,6 +110,8 @@ export class VoiceService {
         descripcion: result.descripcion,
         metodoPago: result.metodoPago ?? undefined,
         fecha: result.fecha ?? today,
+        hora: result.hora ?? undefined,
+        confidenceScale: 100,
         confidence: result.confianza,
       };
     }
@@ -141,6 +145,8 @@ export class VoiceService {
       descripcion: result.descripcion,
       metodoPago: payment.metodoPago,
       fecha: result.fecha ?? today,
+      hora: result.hora ?? undefined,
+      confidenceScale: 100,
       confidence: result.confianza,
     };
   }

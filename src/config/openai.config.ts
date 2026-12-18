@@ -7,5 +7,5 @@ import { registerAs } from '@nestjs/config';
  */
 export default registerAs('openai', () => ({
   apiKey: process.env.OPENAI_API_KEY || '',
-  imageModel: process.env.OPENAI_IMAGE_MODEL || 'gpt-image-1',
+  imageModel: process.env.OPENAI_IMAGE_MODEL?.trim() || 'gpt-image-1',
 }));

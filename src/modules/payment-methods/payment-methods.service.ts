@@ -194,38 +194,32 @@ export class PaymentMethodsService {
       .collection('paymentMethods')
       .doc(paymentMethodId);
 
-    const doc = await paymentMethodRef.get();
+    await firestore.runTransaction(async (tx) => {
+      const doc = await tx.get(paymentMethodRef);
+      if (!doc.exists) throw new NotFoundException('Payment method not found');
+      const data = doc.data() as Omit<PaymentMethod, 'id'>;
+      if (data.userId !== userId) throw new ForbiddenException('Access denied');
+      if (data.isDefault)
+        throw new BadRequestException('Cannot delete default payment methods');
 
-    if (!doc.exists) {
-      throw new NotFoundException('Payment method not found');
-    }
-
-    const data = doc.data() as Omit<PaymentMethod, 'id'>;
-
-    if (data.userId !== userId) {
-      throw new ForbiddenException('Access denied');
-    }
-
-    if (data.isDefault) {
-      throw new BadRequestException('Cannot delete default payment methods');
-    }
-
-    // Verificar si hay gastos asociados
-    const expensesSnapshot = await firestore
-      .collection('users')
-      .doc(userId)
-      .collection('expenses')
-      .where('paymentMethod', '==', data.nombre)
-      .limit(1)
-      .get();
-
-    if (!expensesSnapshot.empty) {
-      throw new BadRequestException(
-        'Cannot delete payment method with associated expenses',
-      );
-    }
-
-    await paymentMethodRef.delete();
+      const current = firestore
+        .collection('expenses')
+        .where('userId', '==', userId)
+        .where('metodoPago', '==', paymentMethodId)
+        .limit(1);
+      const legacy = firestore
+        .collection('users')
+        .doc(userId)
+        .collection('expenses')
+        .where('paymentMethod', '==', data.nombre)
+        .limit(1);
+      if (!(await tx.get(current)).empty || !(await tx.get(legacy)).empty) {
+        throw new BadRequestException(
+          'No puedes eliminar un método utilizado en tus gastos.',
+        );
+      }
+      tx.delete(paymentMethodRef);
+    });
 
     this.logger.log(
       `Deleted payment method ${paymentMethodId} for user ${userId}`,

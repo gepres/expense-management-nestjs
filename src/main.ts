@@ -102,7 +102,9 @@ async function bootstrap() {
   });
 
   const port = configService.get<number>('PORT') || 3000;
-  await app.listen(port, '0.0.0.0');
+  // Los tokens del emulador de Auth son solo para pruebas en este equipo.
+  const host = process.env.FIREBASE_AUTH_EMULATOR_HOST ? '127.0.0.1' : '0.0.0.0';
+  await app.listen(port, host);
 
   const environment = configService.get<string>('NODE_ENV') || 'development';
   logger.log(`🚀 Application is running on: http://localhost:${port}`);

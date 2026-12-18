@@ -17,6 +17,22 @@ export interface EncryptedCardData {
   brand?: 'visa' | 'mastercard' | 'amex' | 'other';
 }
 
+/** Una conciliación confirmada. No contiene datos de tarjeta ni ajustes internos. */
+export interface ReconciliationEntry {
+  sequence: number;
+  currency: string;
+  at: string;
+  previousBank: number;
+  previousCash: number;
+  bank: number;
+  cash: number;
+}
+
+export interface ReconciliationPage {
+  items: ReconciliationEntry[];
+  nextBefore: number | null;
+}
+
 /**
  * Documento Firestore en la colección `accounts`.
  *
@@ -35,10 +51,18 @@ export interface AccountDocument {
   userId: string;
   name: string;
   type: AccountType;
+  cardType?: 'credit' | 'debit';
   bank?: string;
   currency: string;
   icon?: string;
   color?: string;
+  /** Última referencia de saldo. Se mantiene fuera del historial de movimientos. */
+  reconciliation?: Omit<ReconciliationEntry, 'sequence' | 'currency'> & {
+    /** Ausente en la referencia guardada antes de incorporar el historial. */
+    sequence?: number;
+    bankOffsetCents: number;
+    cashOffsetCents: number;
+  };
   initialBankBalance: number;
   initialCashBalance: number;
   bankBalance: number;

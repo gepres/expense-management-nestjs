@@ -17,6 +17,7 @@ import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import type { FrecuenciaProgramado } from '../interfaces/programado.interface';
 
 const FRECUENCIAS: FrecuenciaProgramado[] = [
+  'diaria',
   'semanal',
   'quincenal',
   'mensual',
@@ -31,7 +32,7 @@ export class CreateGastoProgramadoDto {
   cuentaOrigenId: string;
 
   @ApiProperty({ example: 1500 })
-  @IsNumber()
+  @IsNumber({ maxDecimalPlaces: 2 })
   @Min(0.01)
   monto: number;
 

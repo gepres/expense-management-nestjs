@@ -35,7 +35,7 @@ export class CreateTransferenciaProgramadaDto {
   cuentaDestinoId: string;
 
   @ApiProperty({ example: 500 })
-  @IsNumber()
+  @IsNumber({ maxDecimalPlaces: 2 })
   @Min(0.01)
   monto: number;
 

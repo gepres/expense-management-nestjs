@@ -1,20 +1,18 @@
 import { registerAs } from '@nestjs/config';
 
-/**
- * Configuración de Anthropic.
- *
- * - `model`: modelo general (chat, recibos, categorización). Claude 4.x moderno.
- * - `analyticsModel`: modelo dedicado al análisis de métricas/insights. Se
- *   configura aparte para poder ajustar costo/calidad (p.ej. Haiku para bajar
- *   costo, Opus para más profundidad) sin afectar el resto de la app.
- *
- * Ambos son configurables por variables de entorno.
- */
+// La web conserva Sonnet 4.6 si una instalación todavía declara Sonnet 4 retirado.
+export function supportedClaude(value?: string): string {
+  const id = value?.trim();
+  return !id ||
+    /^(claude-sonnet-4(?:-20250514)?|claude-4-sonnet-20250514)$/.test(id)
+    ? 'claude-sonnet-4-6'
+    : id;
+}
 export default registerAs('anthropic', () => ({
   apiKey: process.env.ANTHROPIC_API_KEY,
-  model: process.env.ANTHROPIC_MODEL || 'claude-sonnet-4-6',
-  analyticsModel:
-    process.env.ANTHROPIC_ANALYTICS_MODEL ||
-    process.env.ANTHROPIC_MODEL ||
-    'claude-sonnet-4-6',
+  model: supportedClaude(process.env.ANTHROPIC_MODEL),
+  analyticsModel: supportedClaude(
+    process.env.ANTHROPIC_ANALYTICS_MODEL?.trim() ||
+      process.env.ANTHROPIC_MODEL,
+  ),
 }));

@@ -1,3 +1,5 @@
+import { UpdateModelDto } from './dto/update-model.dto';
+import { UsageReviewService } from './usage-review.service';
 import {
   Body,
   Controller,
@@ -44,6 +46,7 @@ export class AiUsageController {
     private readonly quotaService: QuotaService,
     private readonly vendorCostService: VendorCostService,
     private readonly modelsConfigService: ModelsConfigService,
+    private readonly review: UsageReviewService,
   ) {}
 
   @Get('me')
@@ -99,6 +102,12 @@ export class AiUsageController {
     return this.quotaService.adjustUserQuota(user.uid, dto);
   }
 
+  @Get('legacy-review')
+  @UseGuards(AdminGuard)
+  getLegacyReview() {
+    return this.review.getReview();
+  }
+
   @Get('models')
   @UseGuards(AdminGuard)
   @ApiOperation({
@@ -109,6 +118,15 @@ export class AiUsageController {
   @ApiResponse({ status: 200, description: 'Config de modelos por grupo' })
   getModels() {
     return this.modelsConfigService.getModelConfig();
+  }
+
+  @Put('models')
+  @UseGuards(AdminGuard)
+  @ApiOperation({
+    summary: 'Seleccionar modelo por función con control de versión',
+  })
+  updateModel(@CurrentUser() user: FirebaseUser, @Body() dto: UpdateModelDto) {
+    return this.modelsConfigService.update(dto, user.uid);
   }
 
   @Get('vendor-cost')

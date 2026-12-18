@@ -21,6 +21,9 @@
     }
   ],
   "env": {
-    "NODE_ENV": "production"
+    "NODE_ENV": "production",
+    "WHATSAPP_PROVIDER": "meta",
+    "PROGRAMADOS_OIDC_SUBJECT": "108716424790369830768",
+    "PROGRAMADOS_OIDC_AUDIENCE": "https://expense-management-nestjs.vercel.app/api/programados/cron/run"
   }
 }

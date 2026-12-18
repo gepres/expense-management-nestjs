@@ -1,3 +1,4 @@
+import { imageUsage } from '@gastos/expense-ai';
 import {
   Injectable,
   Logger,
@@ -11,7 +12,7 @@ import { UsageService } from '../ai-usage/usage.service';
 import { UsageContext } from '../ai-usage/interfaces/ai-usage.interface';
 
 /**
- * Generación de imágenes vía OpenAI (`gpt-image-1`).
+ * Generación de imágenes vía OpenAI.
  * Solo se usa para la ilustración IA del roast de Métricas (fase-2).
  *
  * Es OPCIONAL: si no hay `OPENAI_API_KEY`, `enabled` es false y el resto
@@ -21,17 +22,14 @@ import { UsageContext } from '../ai-usage/interfaces/ai-usage.interface';
 export class OpenAiImageService {
   private readonly logger = new Logger(OpenAiImageService.name);
   private readonly client: OpenAI | null;
-  private readonly model: string;
 
   constructor(
     private readonly configService: ConfigService,
     private readonly usageService: UsageService,
   ) {
     const apiKey = this.configService.get<string>('openai.apiKey');
-    this.model =
-      this.configService.get<string>('openai.imageModel') || 'gpt-image-1';
 
-    this.client = apiKey ? new OpenAI({ apiKey }) : null;
+    this.client = apiKey ? new OpenAI({ apiKey, maxRetries: 0 }) : null;
     this.logger.log(
       `OpenAI image service ${this.client ? 'initialized' : 'DISABLED (no OPENAI_API_KEY)'}`,
     );
@@ -57,25 +55,30 @@ export class OpenAiImageService {
     }
 
     try {
-      const res = await this.client.images.generate({
-        model: this.model,
-        prompt,
-        size: '1024x1024',
-        quality: 'medium',
-        n: 1,
-      });
+      const client = this.client;
+      const { value: res, info } = await this.usageService.run(
+        'image',
+        (model) =>
+          client.images.generate({
+            model,
+            prompt,
+            size: '1024x1024',
+            quality: 'medium',
+            n: 1,
+            output_format: 'png',
+          }),
+      );
 
       const b64 = res.data?.[0]?.b64_json;
       if (!b64) {
         throw new ServiceUnavailableException('OpenAI no devolvió imagen.');
       }
 
-      // Registro de consumo (best-effort): imágenes no devuelven tokens.
-      void this.usageService.record({
+      await this.usageService.record({
         provider: 'openai',
-        model: this.model,
-        units: 1,
-        unitType: 'image',
+        model: info.model,
+        routing: info,
+        ...imageUsage(res),
         userId: usageCtx?.userId ?? null,
         scope: usageCtx?.scope ?? 'app',
         feature: usageCtx?.feature ?? 'metrics_image',

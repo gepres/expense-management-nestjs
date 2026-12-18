@@ -1,5 +1,10 @@
+import {
+  priceUsage,
+  runModel,
+  routingDoc,
+  type RouteKey,
+} from '@gastos/expense-ai';
 import { Injectable, Logger } from '@nestjs/common';
-import { ConfigService } from '@nestjs/config';
 import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { FirebaseService } from '../firebase/firebase.service';
 import { RecordUsageParams } from './interfaces/ai-usage.interface';
@@ -21,44 +26,28 @@ import { RecordUsageParams } from './interfaces/ai-usage.interface';
 export class UsageService {
   private readonly logger = new Logger(UsageService.name);
 
-  constructor(
-    private readonly firebase: FirebaseService,
-    private readonly config: ConfigService,
-  ) {}
+  constructor(private readonly firebase: FirebaseService) {}
 
+  async run<T>(key: RouteKey, request: (model: string) => Promise<T>) {
+    return runModel(
+      key,
+      async () => {
+        try {
+          return (
+            await this.firebase.getFirestore().doc(routingDoc).get()
+          ).data();
+        } catch {
+          this.logger.warn(
+            'Configuración IA no disponible. Usando catálogo predeterminado.',
+          );
+          return undefined;
+        }
+      },
+      request,
+    );
+  }
   private monthKey(d: Date = new Date()): string {
     return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
-  }
-
-  private estimateCostUsd(p: RecordUsageParams): number {
-    const pricing = this.config.get<{
-      anthropicInputPer1M: number;
-      anthropicOutputPer1M: number;
-      openaiImageUsd: number;
-      whisperPerMinUsd: number;
-    }>('aiPricing');
-
-    if (!pricing) return 0;
-
-    if (p.provider === 'anthropic') {
-      const inUsd =
-        ((p.inputTokens ?? 0) / 1_000_000) * pricing.anthropicInputPer1M;
-      const outUsd =
-        ((p.outputTokens ?? 0) / 1_000_000) * pricing.anthropicOutputPer1M;
-      return Number((inUsd + outUsd).toFixed(6));
-    }
-
-    if (p.provider === 'openai') {
-      if (p.unitType === 'image') {
-        return Number(((p.units ?? 1) * pricing.openaiImageUsd).toFixed(6));
-      }
-      if (p.unitType === 'audio_seconds') {
-        return Number(
-          (((p.units ?? 0) / 60) * pricing.whisperPerMinUsd).toFixed(6),
-        );
-      }
-    }
-    return 0;
   }
 
   /** Best-effort. Nunca lanza. */
@@ -66,13 +55,27 @@ export class UsageService {
     try {
       const db = this.firebase.getFirestore();
       const now = Timestamp.now();
-      const mes = this.monthKey();
+      const mes = this.monthKey(now.toDate());
       const totalTokens = (p.inputTokens ?? 0) + (p.outputTokens ?? 0);
-      const estimatedCostUsd = this.estimateCostUsd(p);
+      const { cost: estimatedCostUsd, basis } = priceUsage(p, process.env);
+      const nonQuotaTokens =
+        p.provider === 'openai'
+          ? totalTokens
+          : (p.cachedTokens ?? 0) + (p.cacheWriteTokens ?? 0);
+      const scope = p.scope === 'user' && p.userId ? 'user' : 'app';
 
       const event = {
         userId: p.userId ?? null,
-        scope: p.scope,
+        scope,
+        priceVersion: 2,
+        routing: p.routing ?? null,
+        priceBasis: basis,
+        cachedTokens: p.cachedTokens ?? 0,
+        cacheWriteTokens: p.cacheWriteTokens ?? 0,
+        cacheWriteHourTokens: p.cacheWriteHourTokens ?? 0,
+        audioInputTokens: p.audioInputTokens ?? null,
+        imageInputTokens: p.imageInputTokens ?? null,
+        estimatedUnits: p.estimatedUnits ?? false,
         feature: p.feature,
         provider: p.provider,
         model: p.model,
@@ -93,12 +96,31 @@ export class UsageService {
       const rollup = {
         mes,
         totalTokens: inc(totalTokens),
+        nonQuotaTokens: inc(nonQuotaTokens),
+        unpricedCalls: inc(basis === 'unknown' ? 1 : 0),
+        approximateCalls: inc(
+          basis === 'estimated_seconds' || basis === 'image' ? 1 : 0,
+        ),
+        byModel: {
+          [p.model]: {
+            tokens: inc(totalTokens),
+            costUsd: inc(estimatedCostUsd),
+            calls: inc(1),
+          },
+        },
         inputTokens: inc(p.inputTokens ?? 0),
         outputTokens: inc(p.outputTokens ?? 0),
         estimatedCostUsd: inc(estimatedCostUsd),
         calls: inc(1),
         byFeature: {
           [p.feature]: {
+            ...(p.routing
+              ? {
+                  latencyMs: inc(p.routing.latencyMs),
+                  timedCalls: inc(1),
+                  backupCalls: inc(p.routing.backupUsed ? 1 : 0),
+                }
+              : {}),
             tokens: inc(totalTokens),
             calls: inc(1),
             costUsd: inc(estimatedCostUsd),
@@ -114,22 +136,24 @@ export class UsageService {
         updatedAt: now,
       };
 
-      await db.collection('aiUsageEvents').add(event);
-
-      if (p.scope === 'user' && p.userId) {
-        // Top-level (NO subcolección de users): la regla recursiva
-        // users/{uid}/{document=**} daría write al dueño y permitiría
-        // manipular su propia cuota (Fase 2). Top-level → write bloqueado.
-        await db
-          .collection('aiUsageMonthly')
-          .doc(`${p.userId}_${mes}`)
-          .set({ userId: p.userId, scope: 'user', ...rollup }, { merge: true });
+      // En el mes de transición, separar las nuevas llamadas de la serie histórica.
+      const monthly =
+        mes === '2026-12' ? { ...rollup, usageV2: rollup } : rollup;
+      const batch = db.batch();
+      batch.create(db.collection('aiUsageEvents').doc(), event);
+      if (scope === 'user' && p.userId) {
+        batch.set(
+          db.collection('aiUsageMonthly').doc(p.userId + '_' + mes),
+          { userId: p.userId, scope, ...monthly },
+          { merge: true },
+        );
       } else {
-        await db
-          .collection('aiUsageAppMonthly')
-          .doc(mes)
-          .set(rollup, { merge: true });
+        batch.set(db.collection('aiUsageAppMonthly').doc(mes), monthly, {
+          merge: true,
+        });
       }
+
+      await batch.commit();
     } catch (err) {
       this.logger.error(
         'No se pudo registrar el consumo IA (ignorado, best-effort)',

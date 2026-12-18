@@ -31,8 +31,17 @@ async function createNestServer(expressInstance: Express) {
 
   // CORS configuration
   const corsOrigin = configService.get<string>('CORS_ORIGIN');
+  const allowedOrigins = corsOrigin?.split(',').map((origin) => origin.trim());
+  const pilot = configService.get<string>('WHATSAPP_PILOT_ORIGIN');
+  const expires = Date.parse(configService.get<string>('WHATSAPP_PILOT_EXPIRES') || '');
+  const allowPilot = configService.get('WHATSAPP_PROVIDER') === 'both' &&
+    pilot && /^https:\/\/expense-app-gepres--gastos-meta-gi10-[a-z0-9]+\.web\.app$/.test(pilot);
   app.enableCors({
-    origin: corsOrigin ? corsOrigin.split(',') : '*',
+    origin: corsOrigin ? (origin, callback) => {
+      const permitted = !!origin && (!!allowedOrigins?.includes(origin) ||
+        (!!allowPilot && origin === pilot && Date.now() < expires));
+      callback(null, permitted);
+    } : '*',
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization', 'Accept'],

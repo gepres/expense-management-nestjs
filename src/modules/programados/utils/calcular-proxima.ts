@@ -18,7 +18,7 @@ import {
   isBefore,
   setDate,
 } from 'date-fns';
-import { fromZonedTime, toZonedTime } from 'date-fns-tz';
+import { formatInTimeZone, fromZonedTime, toZonedTime } from 'date-fns-tz';
 import { FrecuenciaProgramado } from '../interfaces/programado.interface';
 
 export interface CalcularProximaEjecucionInput {
@@ -40,12 +40,22 @@ export interface CalcularProximaEjecucionInput {
  * Devuelve la próxima fecha (en UTC) en que se debe ejecutar la programación.
  * Devuelve `null` si no quedan ejecuciones futuras.
  */
+export function horaUnica(fecha: Date, zona: string, hora: string): string {
+  // Compatibilidad con clientes que enviaban solo la fecha a medianoche.
+  const local = formatInTimeZone(fecha, zona, 'HH:mm');
+  return local === '00:00' ? hora : local;
+}
+
 export function calcularProximaEjecucion(
   input: CalcularProximaEjecucionInput,
 ): Date | null {
   const ahoraUtc = input.ahora ?? new Date();
   const tz = input.zonaHoraria;
-  const [hh, mm] = parseHora(input.hora);
+  const [hh, mm] = parseHora(
+    input.frecuencia === 'unica' && input.fechaUnica
+      ? horaUnica(input.fechaUnica, tz, input.hora)
+      : input.hora,
+  );
 
   // ---- frecuencia ÚNICA --------------------------------------------------
   if (input.frecuencia === 'unica') {
@@ -86,12 +96,9 @@ export function calcularProximaEjecucion(
       const diaTarget =
         input.diaEjecucion ?? getDayInZone(input.fechaInicio, tz);
       candidata = siguienteDiaSemanaEnZona(partida, diaTarget, tz);
-      // Si la base cae en el día target pero la hora ya pasó (sin ultimaEjecucion),
-      // saltar a la siguiente semana.
-      if (
-        !input.ultimaEjecucion &&
-        sameDayInZone(candidata, ahoraUtc, tz) &&
-        isBefore(candidata, ahoraUtc)
+      while (
+        isBefore(candidata, ahoraUtc) ||
+        isBefore(candidata, input.fechaInicio)
       ) {
         candidata = addDaysInZone(candidata, 7, tz);
       }
@@ -158,6 +165,23 @@ export function calcularProximaEjecucion(
     }
   }
 
+  // Al reanudar no recuperar periodos anteriores ni saltarse el anclaje.
+  const step =
+    input.frecuencia === 'diaria'
+      ? 1
+      : input.frecuencia === 'quincenal'
+        ? 15
+        : input.frecuencia === 'personalizada'
+          ? input.intervaloDias
+          : undefined;
+  if (step) {
+    while (
+      isBefore(candidata, ahoraUtc) ||
+      isBefore(candidata, input.fechaInicio)
+    ) {
+      candidata = addDaysInZone(candidata, step, tz);
+    }
+  }
   if (input.fechaFin && isAfter(candidata, input.fechaFin)) return null;
   return candidata;
 }
@@ -202,16 +226,6 @@ function getDayInZone(fechaUtc: Date, tz: string): number {
   return getDay(toZonedTime(fechaUtc, tz));
 }
 
-function sameDayInZone(a: Date, b: Date, tz: string): boolean {
-  const la = toZonedTime(a, tz);
-  const lb = toZonedTime(b, tz);
-  return (
-    la.getFullYear() === lb.getFullYear() &&
-    la.getMonth() === lb.getMonth() &&
-    la.getDate() === lb.getDate()
-  );
-}
-
 function siguienteDiaSemanaEnZona(
   desde: Date,
   diaTarget: number,
@@ -253,7 +267,7 @@ function siguienteEjecucionMensual(
     : fechaInicio;
   let candidata = calcularDelMes(cursor);
 
-  while (isBefore(candidata, ahoraUtc)) {
+  while (isBefore(candidata, ahoraUtc) || isBefore(candidata, fechaInicio)) {
     cursor = addMonthsInZone(cursor, 1, tz);
     candidata = calcularDelMes(cursor);
   }

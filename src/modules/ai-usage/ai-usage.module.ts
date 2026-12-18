@@ -1,3 +1,4 @@
+import { UsageReviewService } from './usage-review.service';
 import { Module, Global } from '@nestjs/common';
 import { UsageService } from './usage.service';
 import { QuotaService } from './quota.service';
@@ -21,6 +22,7 @@ import { AiUsageController } from './ai-usage.controller';
     QuotaService,
     VendorCostService,
     ModelsConfigService,
+    UsageReviewService,
   ],
   exports: [UsageService, QuotaService],
 })

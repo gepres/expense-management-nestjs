@@ -9,6 +9,7 @@ export class WhatsappService {
   private readonly logger = new Logger(WhatsappService.name);
 
   constructor(private configService: ConfigService) {
+    if (configService.get('WHATSAPP_PROVIDER') === 'meta') return;
     const accountSid = this.configService.get<string>('TWILIO_ACCOUNT_SID');
     const authToken = this.configService.get<string>('TWILIO_AUTH_TOKEN');
     this.whatsappNumber =

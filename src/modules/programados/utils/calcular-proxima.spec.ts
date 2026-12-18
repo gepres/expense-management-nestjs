@@ -277,3 +277,56 @@ describe('calcularProximaEjecucion (backend, TZ-aware)', () => {
     });
   });
 });
+
+describe('regresiones de programación y reanudación', () => {
+  const abril = (day: number, hour = 12, min = 0) =>
+    new Date(Date.UTC(2030, 3, day, hour + 5, min));
+  const config = {
+    hora: '12:00',
+    zonaHoraria: 'America/Lima',
+    fechaInicio: abril(1),
+    ahora: abril(10, 13),
+  };
+
+  it('respeta la hora elegida para una operación única', () => {
+    const fechaUnica = abril(11, 18, 45);
+    expect(
+      calcularProximaEjecucion({ ...config, frecuencia: 'unica', fechaUnica }),
+    ).toEqual(fechaUnica);
+  });
+
+  it('no cobra una mensualidad anterior a la fecha de inicio', () => {
+    expect(
+      calcularProximaEjecucion({
+        ...config,
+        ahora: abril(1),
+        fechaInicio: abril(20),
+        frecuencia: 'mensual',
+        diaEjecucion: 5,
+      }),
+    ).toEqual(abril(35));
+  });
+
+  it('omite semanas ya transcurridas al crear o reanudar', () => {
+    for (const ultimaEjecucion of [undefined, abril(1)]) {
+      const r = calcularProximaEjecucion({
+        ...config,
+        frecuencia: 'semanal',
+        diaEjecucion: 1,
+        ultimaEjecucion,
+      });
+      expect(r).toEqual(abril(15));
+    }
+  });
+
+  it('reanuda desde la primera fecha disponible sin romper el intervalo', () => {
+    expect(
+      calcularProximaEjecucion({
+        ...config,
+        frecuencia: 'personalizada',
+        intervaloDias: 3,
+        ultimaEjecucion: abril(1),
+      }),
+    ).toEqual(abril(13));
+  });
+});
