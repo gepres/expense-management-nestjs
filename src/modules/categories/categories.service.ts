@@ -6,7 +6,7 @@ import {
   ForbiddenException,
 } from '@nestjs/common';
 import { FirebaseService } from '../firebase/firebase.service';
-import { Category, Subcategory } from './interfaces/category.interface';
+import { Category } from './interfaces/category.interface';
 import { CreateCategoryDto } from './dto/create-category.dto';
 import { UpdateCategoryDto } from './dto/update-category.dto';
 import { CreateSubcategoryDto } from './dto/create-subcategory.dto';
@@ -174,19 +174,36 @@ export class CategoriesService {
       throw new ForbiddenException('Access denied');
     }
 
-    if (data.isDefault) {
-      throw new BadRequestException('Cannot modify default categories');
+    // Cada usuario tiene su propia copia. El identificador y el origen se mantienen.
+    const { nombre, icono, color, descripcion, subcategorias } =
+      updateCategoryDto;
+    if (
+      nombre !== undefined &&
+      (typeof nombre !== 'string' || !nombre.trim())
+    ) {
+      throw new BadRequestException(
+        'El nombre de la categoría es obligatorio.',
+      );
+    }
+    if (subcategorias !== undefined && data.isDefault) {
+      throw new BadRequestException(
+        'Edita las subcategorías predeterminadas desde su propio formulario.',
+      );
     }
 
-    const updateData = { ...updateCategoryDto };
-    if (updateData.subcategorias) {
-      updateData.subcategorias = updateData.subcategorias.map((sub) => ({
-        ...sub,
-      }));
-    }
+    const changes = {
+      ...(nombre !== undefined && { nombre: nombre.trim() }),
+      ...(icono !== undefined && { icono }),
+      ...(color !== undefined && { color }),
+      ...(descripcion !== undefined && { descripcion }),
+      ...(subcategorias && {
+        subcategorias: subcategorias.map((sub) => ({ ...sub })),
+      }),
+    };
+    if (!Object.keys(changes).length) return { ...data, id: doc.id };
 
     await categoryRef.update({
-      ...updateData,
+      ...changes,
       updatedAt: Timestamp.now(),
     });
 

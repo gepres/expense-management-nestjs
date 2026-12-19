@@ -64,7 +64,7 @@ export class CategoriesController {
 
   @Patch(':id')
   @ApiOperation({
-    summary: 'Actualizar categoría (solo personalizadas, no predeterminadas)',
+    summary: 'Actualizar una categoría del usuario',
   })
   @ApiResponse({
     status: 200,
@@ -72,7 +72,8 @@ export class CategoriesController {
   })
   @ApiResponse({
     status: 400,
-    description: 'No se pueden modificar categorías predeterminadas',
+    description:
+      'Datos inválidos o intento de sustituir subcategorías predeterminadas',
   })
   @ApiResponse({ status: 404, description: 'Categoría no encontrada' })
   @ApiResponse({ status: 401, description: 'No autenticado' })
