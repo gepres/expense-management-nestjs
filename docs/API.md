@@ -37,7 +37,7 @@ Inventario completo de endpoints. Complementa la documentación interactiva de *
 | GET | `/categories` | 🔒 | Listar categorías |
 | POST | `/categories` | 🔒 | Crear categoría |
 | GET | `/categories/:id` | 🔒 | Obtener categoría |
-| PATCH | `/categories/:id` | 🔒 | Actualizar categoría |
+| PATCH | `/categories/:id` | 🔒 | Editar nombre, icono, color o descripción de la copia personal. El ID y el origen son inmutables. En categorías predeterminadas, usar las rutas de subcategorías para modificar su contenido. |
 | DELETE | `/categories/:id` | 🔒 | Eliminar categoría (bloqueada si tiene gastos) |
 | POST | `/categories/:categoryId/subcategories` | 🔒 | Agregar subcategoría |
 | PATCH | `/categories/:categoryId/subcategories/:subcategoryId` | 🔒 | Actualizar subcategoría |
